@@ -194,9 +194,9 @@ export async function attachStagedImage(database, articleId, payload, { stagingD
   }
 }
 
-export async function storeRemoteImage(database, article, remoteURL, { filesDir, fetchImage = safeFetchImage, fileName = '网页图片' } = {}) {
+export async function storeRemoteImage(database, article, remoteURL, { filesDir, fetchImage = safeFetchImage, fileName = '网页图片', referer = '' } = {}) {
   if (!remoteURL) return null;
-  const image = await fetchImage(remoteURL);
+  const image = referer ? await fetchImage(remoteURL, { referer }) : await fetchImage(remoteURL);
   const sha256 = createHash('sha256').update(image.bytes).digest('hex');
   const extension = imageExtensions[image.contentType];
   if (!extension) throw new Error('远程图片格式不受支持');

@@ -18,7 +18,18 @@ export function isBrokenImportedArticle(article) {
   const body = `${article?.title || ''}\n${article?.content || ''}`;
   return article?.metadata?.importState === 'needs-reimport'
     || article?.metadata?.extractor === 'wechat-article-v1'
+    || /__READER_LOCAL_IMAGE_\d+__/.test(article?.content || '')
     || (/mp\.weixin\.qq\.com/i.test(`${article?.source || ''} ${article?.url || ''}`) && /环境异常|去验证/.test(body));
+}
+
+function pageRefererForArticle(url) {
+  if (!url) return '';
+  try {
+    const parsed = new URL(url);
+    return ['http:', 'https:'].includes(parsed.protocol) ? `${parsed.origin}/` : '';
+  } catch {
+    return '';
+  }
 }
 
 export async function localizeImportedResources(database, article, imported, paths) {
@@ -32,10 +43,11 @@ export async function localizeImportedResources(database, article, imported, pat
   let content = imported.content;
   let leadAttachmentId = null;
   const previousLeadAttachmentId = typeof article.metadata?.leadAttachmentId === 'string' ? article.metadata.leadAttachmentId : '';
+  const referer = pageRefererForArticle(imported.url || article.url);
 
   if (imported.metadata?.leadImage) {
     try {
-      const attachment = await storeRemoteImage(database, article, imported.metadata.leadImage, { ...paths, fileName: '网页主图' });
+      const attachment = await storeRemoteImage(database, article, imported.metadata.leadImage, { ...paths, fileName: '网页主图', referer });
       leadAttachmentId = attachment?.id || null;
       localizedImageCount += 1;
       if (attachment?.id && !localizedAttachmentIds.has(attachment.id)) {
@@ -55,7 +67,7 @@ export async function localizeImportedResources(database, article, imported, pat
       continue;
     }
     try {
-      const attachment = await storeRemoteImage(database, article, descriptor.url, { ...paths, fileName: descriptor.alt || `正文图片 ${index + 1}` });
+      const attachment = await storeRemoteImage(database, article, descriptor.url, { ...paths, fileName: descriptor.alt || `正文图片 ${index + 1}`, referer });
       if (!attachment?.url) throw new Error('正文图片附件创建失败');
       content = replaceLocalizedImageToken(content, descriptor.token, attachment.url);
       if (!embeddedAttachmentIds.includes(attachment.id)) embeddedAttachmentIds.push(attachment.id);

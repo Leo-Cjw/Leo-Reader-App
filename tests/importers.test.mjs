@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { Readable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
-import { assertPublicURL, createPinnedLookup, extractArticle, extractWeChatArticle, isPrivateAddress, isWeChatVerificationPage, normalizeWeChatURL, parseRSS, requestPinnedAddress, resolvePublicURL, safeFetchImage, validateImageSignature } from '../src/server/importers.mjs';
+import { assertPublicURL, createPinnedLookup, decodeTextBytes, extractArticle, extractWeChatArticle, isPrivateAddress, isWeChatVerificationPage, normalizeWeChatURL, parseRSS, requestPinnedAddress, resolvePublicURL, safeFetchImage, validateImageSignature } from '../src/server/importers.mjs';
 
 test('private network addresses are rejected', async () => {
   for (const address of [
@@ -224,4 +224,31 @@ test('RSS parser handles RSS items and stable IDs', () => {
   assert.equal(feed.items.length, 1);
   assert.equal(feed.items[0].title, '第一篇');
   assert.match(feed.items[0].id, /^rss-/);
+});
+
+test('decodeTextBytes handles GBK/GB18030 from Content-Type header and meta charset', () => {
+  // GBK bytes for "中文编码测试"
+  const gbkBytes = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0xb1, 0xe0, 0xc2, 0xeb, 0xb2, 0xe2, 0xca, 0xd4]);
+  assert.equal(decodeTextBytes(gbkBytes, 'text/html; charset=gbk'), '中文编码测试');
+  const htmlBytes = Buffer.concat([
+    Buffer.from('<html><head><meta charset="gb18030"></head><body>', 'ascii'),
+    gbkBytes,
+    Buffer.from('</body></html>', 'ascii')
+  ]);
+  assert.match(decodeTextBytes(htmlBytes, 'text/html'), /中文编码测试/);
+});
+
+test('article extractor resolves lazy data-src/srcset/picture images, preserves code languages and degrades >16 images', () => {
+  const extraImages = Array.from({ length: 16 }, (_, index) => `<p><img src="https://cdn.example.com/extra-${index}.png" alt="附图 ${index}"></p>`).join('');
+  const html = `<!doctype html><html><head><title>工程实践</title></head><body><article><h1>工程实践</h1><p>这是一段足够长的正文内容，用于验证懒加载图片、响应式图片、代码块语言和超限图片离线降级，包含异常实体 &#999999999; 不应崩溃。</p><p><img src="data:image/svg+xml,<svg/>" data-src="https://cdn.example.com/lazy.png" alt="懒加载图"></p><picture><source srcset="https://cdn.example.com/small.webp 400w, https://cdn.example.com/large.webp 1200w"><img src="data:image/gif;base64,R0lGODlh" alt="响应式图"></picture><pre><code class="language-ts">const reader: string = "local-first";\n</code></pre>${extraImages}</article></body></html>`;
+  const article = extractArticle(html, 'https://example.com/post');
+  assert.equal(article.metadata.inlineImages[0].url, 'https://cdn.example.com/lazy.png');
+  assert.equal(article.metadata.inlineImages[1].url, 'https://cdn.example.com/large.webp');
+  assert.equal(article.metadata.inlineImages.length, 16);
+  assert.equal(article.metadata.inlineImageCount, 18);
+  assert.match(article.content, /```ts\nconst reader: string = "local-first";\n```/);
+  // Images beyond the 16-image limit must degrade to clickable links instead of remote ![]() tags
+  assert.doesNotMatch(article.content, /!\[[^\]]*\]\(https?:\/\//);
+  assert.match(article.content, /\[附图 14 · 未离线保存\]\(<https:\/\/cdn\.example\.com\/extra-14\.png>\)/);
+  assert.match(article.content, /\[附图 15 · 未离线保存\]\(<https:\/\/cdn\.example\.com\/extra-15\.png>\)/);
 });

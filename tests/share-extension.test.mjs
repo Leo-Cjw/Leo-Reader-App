@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readPlistSync } from './lib/read-plist.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nativeRoot = path.join(projectRoot, 'native', 'share-extension');
@@ -71,9 +72,7 @@ test('Share Extension stages one bounded file with private permissions, digest a
 
 test('Share Extension declares strict single URL, text or file activation and sandbox-only entitlement', async () => {
   const packageJSON = JSON.parse(await readFile(path.join(projectRoot, 'package.json'), 'utf8'));
-  const plist = JSON.parse(execFileSync('/usr/bin/plutil', [
-    '-convert', 'json', '-o', '-', path.join(nativeRoot, 'Info.plist')
-  ], { encoding: 'utf8' }));
+  const plist = readPlistSync(path.join(nativeRoot, 'Info.plist'));
   assert.equal(plist.CFBundleIdentifier, 'com.reader.localfirst.share-extension');
   assert.equal(plist.CFBundlePackageType, 'XPC!');
   assert.equal(plist.CFBundleShortVersionString, packageJSON.version);
@@ -88,9 +87,7 @@ test('Share Extension declares strict single URL, text or file activation and sa
   });
   assert.equal(plist.NSExtension.NSExtensionAttributes.NSExtensionActivationUsesStrictMatching, true);
 
-  const entitlements = JSON.parse(execFileSync('/usr/bin/plutil', [
-    '-convert', 'json', '-o', '-', path.join(nativeRoot, 'entitlements.plist')
-  ], { encoding: 'utf8' }));
+  const entitlements = readPlistSync(path.join(nativeRoot, 'entitlements.plist'));
   assert.deepEqual(entitlements, { 'com.apple.security.app-sandbox': true });
 });
 
@@ -100,9 +97,7 @@ test('mac packaging embeds, signs and verifies a Universal Share Extension witho
   const afterPack = await readFile(path.join(projectRoot, 'scripts', 'after-pack.cjs'), 'utf8');
   const universal = await readFile(path.join(projectRoot, 'scripts', 'build-universal-mac.mjs'), 'utf8');
   const release = await readFile(path.join(projectRoot, 'scripts', 'build-mac-release.mjs'), 'utf8');
-  const appEntitlements = JSON.parse(execFileSync('/usr/bin/plutil', [
-    '-convert', 'json', '-o', '-', path.join(projectRoot, 'native', 'entitlements.mac.plist')
-  ], { encoding: 'utf8' }));
+  const appEntitlements = readPlistSync(path.join(projectRoot, 'native', 'entitlements.mac.plist'));
 
   assert.equal(packageJSON.version, '1.1.1');
   assert.equal(packageJSON.build.buildVersion, '111');

@@ -10,6 +10,7 @@ import {
   verifyReleaseManifest,
   writeMacReleaseManifest
 } from '../scripts/lib/release-manifest.mjs';
+import { readPlistSync } from './lib/read-plist.mjs';
 
 const projectRoot = path.resolve(import.meta.dirname, '..');
 const lipo = path.join(projectRoot, 'scripts', 'toolchain', 'lipo');
@@ -37,7 +38,7 @@ test('native bundle templates match the canonical package release identity', asy
     [path.join(projectRoot, 'native', 'spotlight-helper', 'Info.plist'), 'Reader Spotlight Helper'],
     [path.join(projectRoot, 'native', 'transcription-helper', 'Info.plist'), 'Reader Transcription Helper']
   ]) {
-    const plist = JSON.parse(execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], { encoding: 'utf8' }));
+    const plist = readPlistSync(plistPath);
     assert.doesNotThrow(() => assertBundleMetadata(plist, label, metadata));
   }
 });

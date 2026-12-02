@@ -6,9 +6,10 @@ import path from 'node:path';
 import { ReaderDatabase } from '../src/server/db.mjs';
 import { isBrokenImportedArticle, localizeImportedResources } from '../src/server/import-worker.mjs';
 
-test('v1 WeChat imports are eligible for an in-place formatting upgrade', () => {
+test('v1 WeChat imports and interrupted placeholder tokens are eligible for an in-place repair', () => {
   assert.equal(isBrokenImportedArticle({ metadata: { extractor: 'wechat-article-v1' } }), true);
   assert.equal(isBrokenImportedArticle({ metadata: { extractor: 'wechat-article-v2' } }), false);
+  assert.equal(isBrokenImportedArticle({ content: '正文 ![图](__READER_LOCAL_IMAGE_0__)' }), true);
 });
 
 test('a formatting upgrade hides a superseded lead image without deleting the attachment', async (t) => {
