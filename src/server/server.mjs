@@ -28,6 +28,7 @@ import { createSpotlightService } from './spotlight.mjs';
 import { createSemanticSearchService } from './semantic-search.mjs';
 import { createAutomaticBackupService } from './automatic-backups.mjs';
 import { desktopOnlyDouyinError, extractDouyinURL } from './douyin.mjs';
+import { classifyAIShareURL } from './ai-share-importers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(__dirname, '../..');
@@ -473,7 +474,15 @@ export async function createReaderServer({
             throw wrapped;
           }
           const publicURL = await requiredPublicURL(body.url ?? input);
-          job = await database.createImportJob('url', { url: publicURL, collectionId: body.collection_id || 'inbox' });
+          const aiShare = classifyAIShareURL(publicURL);
+          if (aiShare?.kind === 'chatgpt-private' || aiShare?.kind === 'gemini-private') {
+            throw new HTTPError(400, aiShare.error);
+          }
+          job = await database.createImportJob(
+            'url',
+            { url: publicURL, collectionId: body.collection_id || 'inbox' },
+            aiShare?.platform ? { platform: aiShare.platform } : undefined
+          );
         }
         importWorker.poke();
         return sendJSON(response, 202, { job: publicImportJob(job) });

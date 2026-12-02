@@ -144,16 +144,27 @@ export function runParserTask(request, options) {
   return enqueueParser(() => runChildParser(request, options));
 }
 
-export async function parseArticleInProcess(html, canonicalURL, options) {
-  if (typeof html !== 'string' || !html) throw parserError('网页正文为空');
-  if (typeof canonicalURL !== 'string' || canonicalURL.length > 2048) throw parserError('网页地址无效');
-  const result = await runParserTask({ task: 'html', html, canonicalURL }, { timeoutMs: 15_000, ...options });
+function validateParsedArticleResult(result) {
   if (!result || typeof result !== 'object' || Array.isArray(result)) throw parserError('网页解析结果无效');
   if (typeof result.title !== 'string' || typeof result.content !== 'string' || !result.content) throw parserError('网页解析结果缺少正文');
   if (result.title.length > 500 || result.content.length > 4_000_000 || JSON.stringify(result.metadata || {}).length > 1_000_000) {
     throw parserError('网页解析结果超过安全限制', 413);
   }
   return result;
+}
+
+export async function parseArticleInProcess(html, canonicalURL, options) {
+  if (typeof html !== 'string' || !html) throw parserError('网页正文为空');
+  if (typeof canonicalURL !== 'string' || canonicalURL.length > 2048) throw parserError('网页地址无效');
+  const result = await runParserTask({ task: 'html', html, canonicalURL }, { timeoutMs: 15_000, ...options });
+  return validateParsedArticleResult(result);
+}
+
+export async function parseGeminiShareInProcess({ batchBody = '', html = '', canonicalURL }, options) {
+  if (typeof canonicalURL !== 'string' || canonicalURL.length > 2048) throw parserError('网页地址无效');
+  if ((!batchBody || typeof batchBody !== 'string') && (!html || typeof html !== 'string')) throw parserError('Gemini 分享内容为空');
+  const result = await runParserTask({ task: 'gemini-share', batchBody: String(batchBody || ''), html: String(html || ''), canonicalURL }, { timeoutMs: 15_000, ...options });
+  return validateParsedArticleResult(result);
 }
 
 export async function extractPDFTextInProcess(sourcePath, options) {

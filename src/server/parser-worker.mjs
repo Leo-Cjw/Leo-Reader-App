@@ -1,4 +1,4 @@
-const MAX_STDIN_BYTES = 12 * 1024 * 1024;
+const MAX_STDIN_BYTES = 24 * 1024 * 1024;
 let responseMarker = '__READER_PARSER_INVALID_RESPONSE__';
 
 async function readRequest() {
@@ -19,6 +19,10 @@ async function execute(request) {
   if (request.task === 'html') {
     const { extractArticle } = await import('./importers.mjs');
     return extractArticle(request.html, request.canonicalURL);
+  }
+  if (request.task === 'gemini-share') {
+    const { extractGeminiShare } = await import('./ai-share-importers.mjs');
+    return extractGeminiShare({ batchBody: request.batchBody || '', html: request.html || '', canonicalURL: request.canonicalURL });
   }
   if (request.task === 'pdf-text') {
     const { extractPDFText } = await import('./parser-tasks.mjs');

@@ -220,6 +220,9 @@ export class TranscriptionService {
       });
       timer = setTimeout(() => fail(new Error('本地转写超时')), 2 * 60 * 60 * 1000);
       timer.unref?.();
+      child.stdin.on('error', (error) => {
+        if (error?.code !== 'EPIPE') fail(error);
+      });
       child.stdin.end(request);
     });
   }

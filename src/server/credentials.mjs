@@ -25,6 +25,9 @@ async function runSecurity(args, { input = '', timeoutMs = 20_000 } = {}) {
       clearTimeout(timer);
       resolve({ code: Number(code), stdout: Buffer.concat(stdout).toString('utf8').trim(), stderr: Buffer.concat(stderr).toString('utf8').trim() });
     });
+    child.stdin.on('error', (error) => {
+      if (error?.code !== 'EPIPE') reject(error);
+    });
     child.stdin.end(input);
   });
 }

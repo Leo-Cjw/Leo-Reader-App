@@ -9,8 +9,16 @@ import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
+import {
+  buildGeminiBatchExecuteRequest,
+  classifyAIShareURL,
+  extractChatGPTShare,
+  extractGeminiBatchParams,
+  normalizeChatGPTShareURL
+} from './ai-share-importers.mjs';
 
 const MAX_REMOTE_BYTES = 4 * 1024 * 1024;
+const MAX_AI_SHARE_BYTES = 16 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_INLINE_IMAGES = 16;
@@ -30,6 +38,7 @@ const NON_PUBLIC_IPV6 = [
 function browserHeaders(accept, url, extraHeaders = {}) {
   const headers = {
     accept,
+    'accept-encoding': 'gzip, deflate, br',
     'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
     'cache-control': 'no-cache',
     'user-agent': DESKTOP_USER_AGENT,
@@ -177,8 +186,30 @@ export function createPinnedLookup({ address, family }) {
   };
 }
 
+export function decodeTextBytes(bytes, contentType = '') {
+  const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || '');
+  const headerCharset = String(contentType || '').match(/charset\s*=\s*["']?([a-z0-9._-]+)/i)?.[1]?.trim() || '';
+  let charset = headerCharset;
+  if (!charset) {
+    const headSample = buffer.subarray(0, 4096).toString('latin1');
+    const metaCharset = headSample.match(/<meta[^>]+charset\s*=\s*["']?([a-z0-9._-]+)/i)?.[1]
+      || headSample.match(/<meta[^>]+http-equiv\s*=\s*["']?content-type["']?[^>]+content\s*=\s*["'][^"']*charset\s*=\s*([a-z0-9._-]+)/i)?.[1]
+      || '';
+    charset = metaCharset.trim();
+  }
+  const normalized = charset.toLowerCase();
+  if (normalized && normalized !== 'utf-8' && normalized !== 'utf8') {
+    try {
+      return new TextDecoder(normalized).decode(buffer);
+    } catch {}
+  }
+  return buffer.toString('utf8');
+}
+
 export function requestPinnedAddress(url, target, {
+  method = 'GET',
   headers,
+  body = null,
   maxBytes,
   label,
   timeoutMs = REQUEST_TIMEOUT_MS,
@@ -195,13 +226,15 @@ export function requestPinnedAddress(url, target, {
       callback(value);
     };
     const hostname = normalizedHostname(url);
+    const payload = body === null || body === undefined ? null : (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'));
+    const requestHeaders = payload !== null ? { ...headers, 'content-length': String(payload.length) } : headers;
     const request = requestImpl({
       protocol: url.protocol,
       hostname,
       port: url.port || undefined,
-      method: 'GET',
+      method,
       path: `${url.pathname}${url.search}`,
-      headers,
+      headers: requestHeaders,
       agent: false,
       lookup: createPinnedLookup(target),
       ...(url.protocol === 'https:' && !net.isIP(hostname) ? { servername: hostname } : {})
@@ -228,7 +261,8 @@ export function requestPinnedAddress(url, target, {
       if (responseStarted) error.readerResponseStarted = true;
       finish(reject, error);
     });
-    request.end();
+    if (payload !== null) request.end(payload);
+    else request.end();
   });
 }
 
@@ -253,13 +287,14 @@ async function requestPublicTarget(target, options) {
 export async function safeFetchText(value, {
   accept = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5',
   headers = {},
-  allowNotModified = false
+  allowNotModified = false,
+  maxBytes = MAX_REMOTE_BYTES
 } = {}) {
   let target = await resolvePublicURL(value);
   for (let redirect = 0; redirect < 5; redirect += 1) {
     const response = await requestPublicTarget(target, {
       headers: browserHeaders(accept, target.url, headers),
-      maxBytes: MAX_REMOTE_BYTES,
+      maxBytes,
       label: '远程内容'
     });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
@@ -280,10 +315,11 @@ export async function safeFetchText(value, {
       error.httpStatus = response.status;
       throw error;
     }
+    const contentType = responseHeader(response.headers, 'content-type');
     return {
-      text: response.bytes.toString('utf8'),
+      text: decodeTextBytes(response.bytes, contentType),
       url: target.url.toString(),
-      contentType: responseHeader(response.headers, 'content-type'),
+      contentType,
       status: response.status,
       etag: responseHeader(response.headers, 'etag') || null,
       lastModified: responseHeader(response.headers, 'last-modified') || null
@@ -292,28 +328,72 @@ export async function safeFetchText(value, {
   throw new Error('重定向次数过多');
 }
 
-export async function safeFetchImage(value) {
-  let target = await resolvePublicURL(value);
-  for (let redirect = 0; redirect < 5; redirect += 1) {
-    const response = await requestPublicTarget(target, {
-      headers: browserHeaders('image/avif,image/webp,image/png,image/jpeg,image/gif,image/heic;q=0.8', target.url),
-      maxBytes: MAX_IMAGE_BYTES,
-      label: '远程主图'
-    });
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = responseHeader(response.headers, 'location');
-      if (!location) throw new Error('图片重定向缺少目标地址');
-      target = await resolvePublicURL(new URL(location, target.url).toString());
-      continue;
-    }
-    if (response.status < 200 || response.status >= 300) throw new Error(`图片服务器返回 ${response.status}`);
-    const contentType = responseHeader(response.headers, 'content-type').split(';')[0].trim().toLowerCase();
-    if (!/^image\/(png|jpe?g|webp|gif|avif|heic)$/.test(contentType)) throw new Error('远程主图格式不受支持');
-    const bytes = response.bytes;
-    if (!validateImageSignature(bytes, contentType)) throw new Error('远程主图内容与 MIME 类型不一致');
-    return { bytes, url: target.url.toString(), contentType };
+export async function safePostText(value, {
+  body = '',
+  contentType = 'application/x-www-form-urlencoded;charset=UTF-8',
+  accept = '*/*',
+  headers = {}
+} = {}) {
+  const target = await resolvePublicURL(value);
+  if (target.url.protocol !== 'https:') throw new Error('远程接口仅允许 HTTPS');
+  const response = await requestPublicTarget(target, {
+    method: 'POST',
+    headers: browserHeaders(accept, target.url, { 'content-type': contentType, ...headers }),
+    body,
+    maxBytes: MAX_REMOTE_BYTES,
+    label: '远程接口响应'
+  });
+  if (response.status < 200 || response.status >= 300) {
+    const error = new Error(`远程服务器返回 ${response.status}`);
+    error.httpStatus = response.status;
+    throw error;
   }
-  throw new Error('图片重定向次数过多');
+  const responseContentType = responseHeader(response.headers, 'content-type');
+  return {
+    text: decodeTextBytes(response.bytes, responseContentType),
+    url: target.url.toString(),
+    contentType: responseContentType,
+    status: response.status
+  };
+}
+
+export async function safeFetchImage(value, { referer = '' } = {}) {
+  const fetchOnce = async (extraHeaders) => {
+    let target = await resolvePublicURL(value);
+    for (let redirect = 0; redirect < 5; redirect += 1) {
+      const response = await requestPublicTarget(target, {
+        headers: browserHeaders('image/avif,image/webp,image/png,image/jpeg,image/gif,image/heic;q=0.8', target.url, extraHeaders),
+        maxBytes: MAX_IMAGE_BYTES,
+        label: '远程主图'
+      });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = responseHeader(response.headers, 'location');
+        if (!location) throw new Error('图片重定向缺少目标地址');
+        target = await resolvePublicURL(new URL(location, target.url).toString());
+        continue;
+      }
+      if (response.status < 200 || response.status >= 300) {
+        const error = new Error(`图片服务器返回 ${response.status}`);
+        error.httpStatus = response.status;
+        throw error;
+      }
+      const contentType = responseHeader(response.headers, 'content-type').split(';')[0].trim().toLowerCase();
+      if (!/^image\/(png|jpe?g|webp|gif|avif|heic)$/.test(contentType)) throw new Error('远程主图格式不受支持');
+      const bytes = response.bytes;
+      if (!validateImageSignature(bytes, contentType)) throw new Error('远程主图内容与 MIME 类型不一致');
+      return { bytes, url: target.url.toString(), contentType };
+    }
+    throw new Error('图片重定向次数过多');
+  };
+
+  if (referer) {
+    try {
+      return await fetchOnce({ referer });
+    } catch (error) {
+      if (error?.httpStatus !== 403) throw error;
+    }
+  }
+  return await fetchOnce({});
 }
 
 export async function safeFetchMedia(value, { maxBytes = 100 * 1024 * 1024 } = {}) {
@@ -398,8 +478,14 @@ function decodeEntities(text) {
   return String(text || '').replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (match, code) => {
     const lower = code.toLowerCase();
     if (lower in named) return named[lower];
-    if (lower.startsWith('#x')) return String.fromCodePoint(Number.parseInt(lower.slice(2), 16));
-    if (lower.startsWith('#')) return String.fromCodePoint(Number.parseInt(lower.slice(1), 10));
+    if (lower.startsWith('#x') || lower.startsWith('#')) {
+      const codePoint = lower.startsWith('#x')
+        ? Number.parseInt(lower.slice(2), 16)
+        : Number.parseInt(lower.slice(1), 10);
+      if (Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff) {
+        return String.fromCodePoint(codePoint);
+      }
+    }
     return match;
   });
 }
@@ -440,13 +526,54 @@ function metaContent(document, selectors) {
 }
 
 function absoluteURL(value, baseURL) {
-  if (!value || /^data:|^blob:/i.test(value)) return null;
+  if (!value || /^data:|^blob:|^about:/i.test(String(value).trim())) return null;
   try {
-    const url = new URL(value, baseURL);
+    const url = new URL(String(value).trim(), baseURL);
     return ['http:', 'https:'].includes(url.protocol) ? url.toString() : null;
   } catch {
     return null;
   }
+}
+
+function parseSrcsetURL(srcset, baseURL) {
+  const raw = String(srcset || '').trim();
+  if (!raw) return null;
+  let bestURL = null;
+  let bestScore = -1;
+  for (const entry of raw.split(',')) {
+    const parts = entry.trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) continue;
+    const candidate = absoluteURL(parts[0], baseURL);
+    if (!candidate) continue;
+    const descriptor = parts[1] || '';
+    const score = /^\d+w$/i.test(descriptor)
+      ? Number.parseInt(descriptor, 10)
+      : /^\d+(?:\.\d+)?x$/i.test(descriptor) ? Number.parseFloat(descriptor) * 1000 : 1;
+    if (score > bestScore) {
+      bestScore = score;
+      bestURL = candidate;
+    }
+  }
+  return bestURL;
+}
+
+function resolveImageSource(image, canonicalURL) {
+  for (const attribute of ['data-actualsrc', 'data-original', 'data-src', 'data-lazy-src', 'src']) {
+    const candidate = absoluteURL(image.getAttribute(attribute), canonicalURL);
+    if (candidate) return candidate;
+  }
+  for (const attribute of ['data-srcset', 'srcset']) {
+    const candidate = parseSrcsetURL(image.getAttribute(attribute), canonicalURL);
+    if (candidate) return candidate;
+  }
+  const picture = image.parentElement?.tagName?.toLowerCase() === 'picture' ? image.parentElement : null;
+  if (picture) {
+    for (const source of picture.querySelectorAll('source')) {
+      const candidate = parseSrcsetURL(source.getAttribute('srcset') || source.getAttribute('data-srcset'), canonicalURL);
+      if (candidate) return candidate;
+    }
+  }
+  return null;
 }
 
 export function normalizeWeChatURL(value) {
@@ -478,9 +605,9 @@ function prepareReadableMarkdown(contentHTML, canonicalURL) {
   const sourceURLs = new Set();
   const candidates = [...document.querySelectorAll('img')];
   for (const image of candidates) {
-    const source = image.getAttribute('src') || image.getAttribute('data-src') || image.getAttribute('data-original') || image.getAttribute('data-lazy-src');
-    const remoteURL = absoluteURL(source, canonicalURL);
+    const remoteURL = resolveImageSource(image, canonicalURL);
     image.removeAttribute('srcset');
+    image.removeAttribute('data-srcset');
     image.removeAttribute('sizes');
     image.removeAttribute('loading');
     if (!remoteURL) {
@@ -494,7 +621,12 @@ function prepareReadableMarkdown(contentHTML, canonicalURL) {
       imageTokens.set(remoteURL, token);
       inlineImages.push({ token, url: remoteURL, alt: image.getAttribute('alt')?.trim().slice(0, 180) || '' });
     }
-    image.setAttribute('src', token || remoteURL);
+    if (token) {
+      image.setAttribute('src', token);
+    } else {
+      image.removeAttribute('src');
+      image.setAttribute('data-reader-unlocalized-url', remoteURL);
+    }
   }
   for (const source of document.querySelectorAll('picture source')) source.remove();
 
@@ -524,8 +656,13 @@ function prepareReadableMarkdown(contentHTML, canonicalURL) {
   turndown.addRule('readerImages', {
     filter: 'img',
     replacement(_content, node) {
-      const src = node.getAttribute('src') || '';
       const alt = (node.getAttribute('alt') || '').replaceAll('[', '\\[').replaceAll(']', '\\]');
+      const unlocalized = node.getAttribute('data-reader-unlocalized-url') || '';
+      if (unlocalized) {
+        const safeRemote = unlocalized.replaceAll('>', '%3E');
+        return `\n\n[${alt || '在线图片'} · 未离线保存](<${safeRemote}>)\n\n`;
+      }
+      const src = node.getAttribute('src') || '';
       return src ? `\n\n![${alt}](${src})\n\n` : '';
     }
   });
@@ -539,7 +676,9 @@ function prepareReadableMarkdown(contentHTML, canonicalURL) {
 export function extractWeChatArticle(html, canonicalURL) {
   const { document } = parseHTML(html);
   const contentRoot = document.querySelector('#js_content');
-  const title = document.querySelector('#activity-name .js_title_inner')?.textContent?.trim() || metaContent(document, ['meta[property="og:title"]']);
+  const title = document.querySelector('#activity-name .js_title_inner')?.textContent?.trim()
+    || document.querySelector('#activity-name')?.textContent?.trim()
+    || metaContent(document, ['meta[property="og:title"]']);
   if (!contentRoot || !title) throw new Error('微信文章正文结构不完整，请稍后重试或改用粘贴正文导入');
   const contentClone = contentRoot.cloneNode(true);
   for (const element of contentClone.querySelectorAll('script,style,iframe,mp-style-type,[style*="display: none"]')) element.remove();
@@ -577,7 +716,22 @@ export function extractWeChatArticle(html, canonicalURL) {
   };
 }
 
+function collectCodeLanguageClasses(document) {
+  const preserved = new Set();
+  for (const node of document.querySelectorAll('pre, code')) {
+    const className = node.getAttribute('class') || '';
+    for (const token of className.split(/\s+/)) {
+      if (/^(?:language|lang)-[a-z0-9_+#.-]+$/i.test(token)) preserved.add(token);
+    }
+  }
+  return [...preserved];
+}
+
 export function extractArticle(html, canonicalURL) {
+  const aiShare = classifyAIShareURL(canonicalURL);
+  if (aiShare?.kind === 'chatgpt-share' || aiShare?.kind === 'chatgpt-post') {
+    return extractChatGPTShare(html, canonicalURL);
+  }
   if (new URL(canonicalURL).hostname.toLowerCase() === 'mp.weixin.qq.com' && /id=["']js_content["']/i.test(html)) return extractWeChatArticle(html, canonicalURL);
   const safeBase = canonicalURL.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
   const withBase = /<base\b/i.test(html) ? html : html.replace(/<head([^>]*)>/i, `<head$1><base href="${safeBase}">`);
@@ -587,7 +741,8 @@ export function extractArticle(html, canonicalURL) {
     base.setAttribute('href', canonicalURL);
     document.head?.prepend(base);
   }
-  const readable = new Readability(document.cloneNode(true), { charThreshold: 80, keepClasses: false }).parse();
+  const classesToPreserve = collectCodeLanguageClasses(document);
+  const readable = new Readability(document.cloneNode(true), { charThreshold: 80, keepClasses: false, classesToPreserve }).parse();
   const rawFallback = htmlToText(document.querySelector('article')?.innerHTML || document.querySelector('main')?.innerHTML || document.body?.innerHTML || html);
   const readableText = readable?.textContent?.replace(/\s+/g, ' ').trim() || rawFallback;
   const prepared = readable?.content ? prepareReadableMarkdown(readable.content, canonicalURL) : { markdown: rawFallback, inlineImages: [], inlineImageTotal: 0 };
@@ -621,14 +776,47 @@ export function extractArticle(html, canonicalURL) {
 
 export async function importURL(value) {
   const requestedURL = new URL(value);
-  const response = await safeFetchText(value);
+  const initialAIShare = classifyAIShareURL(value);
+  if (initialAIShare?.kind === 'chatgpt-private' || initialAIShare?.kind === 'gemini-private') {
+    throw new Error(initialAIShare.error);
+  }
+  const isAIShare = Boolean(initialAIShare);
+  const response = await safeFetchText(value, isAIShare ? { maxBytes: MAX_AI_SHARE_BYTES } : undefined);
   if (requestedURL.hostname.toLowerCase() === 'mp.weixin.qq.com' && isWeChatVerificationPage(response.text, response.url)) {
     throw new Error('微信暂时要求环境验证，Reader 没有保存验证页。请稍后重试，或在微信中复制正文后用 Markdown 导入');
   }
+  const resolvedAIShare = classifyAIShareURL(response.url) || initialAIShare;
+  if (resolvedAIShare?.kind === 'gemini-share' || resolvedAIShare?.kind === 'gemini-short') {
+    const shareId = response.url.match(/\/share\/([a-zA-Z0-9_-]{4,128})/)?.[1] || resolvedAIShare.shareId;
+    const canonicalURL = shareId ? `https://gemini.google.com/share/${shareId}` : response.url;
+    let batchBody = '';
+    if (shareId) {
+      const rpc = buildGeminiBatchExecuteRequest(shareId, extractGeminiBatchParams(response.text));
+      try {
+        const rpcResponse = await safePostText(rpc.url, {
+          body: rpc.body,
+          contentType: rpc.contentType,
+          headers: { origin: 'https://gemini.google.com', referer: canonicalURL }
+        });
+        batchBody = rpcResponse.text;
+      } catch {}
+    }
+    const { parseGeminiShareInProcess } = await import('./parser-process.mjs');
+    return await parseGeminiShareInProcess({ batchBody, html: response.text, canonicalURL }, { maxInputBytes: 24 * 1024 * 1024 });
+  }
   if (!/html|xhtml/i.test(response.contentType) && !/<html/i.test(response.text)) throw new Error('该地址不是可阅读的网页');
-  const canonicalURL = requestedURL.hostname.toLowerCase() === 'mp.weixin.qq.com' ? normalizeWeChatURL(value) : response.url;
+  const isChatGPTShare = resolvedAIShare?.kind === 'chatgpt-share' || resolvedAIShare?.kind === 'chatgpt-post';
+  const canonicalURL = requestedURL.hostname.toLowerCase() === 'mp.weixin.qq.com'
+    ? normalizeWeChatURL(value)
+    : isChatGPTShare
+      ? normalizeChatGPTShareURL(response.url || value)
+      : response.url;
   const { parseArticleInProcess } = await import('./parser-process.mjs');
-  return await parseArticleInProcess(response.text, canonicalURL);
+  return await parseArticleInProcess(
+    response.text,
+    canonicalURL,
+    isChatGPTShare ? { maxInputBytes: 24 * 1024 * 1024 } : undefined
+  );
 }
 
 function tagValue(block, name) {
